@@ -49,6 +49,7 @@ workflow secrets, shell profile):
 | `OBSERVO_BASE_URL` | no | `https://api.observoai.co` | Override for self-hosted / staging |
 | `OBSERVO_RUN_KEY` | no | — | Attach to an existing run (e.g. created by CI orchestrator). When unset, the reporter creates a new run via `observo run create`. |
 | `OBSERVO_PLAN` | no | — | Plan key to associate the run with (only when reporter creates the run) |
+| `OBSERVO_RUN_KEY_FILE` | no | — | When the reporter creates the run, write its identity (`{run_key, run_url}`) as JSON to this path so a later CI step can read the run back. No-op in attach mode. Also settable as the `metadataFile` option. |
 | `OBSERVO_CLI_PATH` | no | `observo` | Override if the CLI is installed under a non-standard path |
 
 If `OBSERVO_API_KEY` is unset, the reporter no-ops entirely — local
@@ -151,6 +152,7 @@ reporter: [
   ['@observo-ai/playwright-reporter', {
     plan: 'REGRESSION',     // overrides OBSERVO_PLAN env
     uploadPassed: true,     // upload attachments on passing tests too
+    metadataFile: '.observo-metadata.json', // write the self-created run key here
   }],
 ],
 ```
@@ -159,6 +161,7 @@ reporter: [
 |---|---|---|
 | `plan` | `OBSERVO_PLAN` env | Plan key passed to `observo run create` (no-op when `OBSERVO_RUN_KEY` is set) |
 | `uploadPassed` | `false` | Upload attachments on passed/skipped tests. Default off to keep dashboard storage bounded on green runs. |
+| `metadataFile` | `OBSERVO_RUN_KEY_FILE` env | When the reporter creates the run, write `{run_key, run_url}` JSON here so a downstream CI step can recover the run key after Playwright exits. No-op in attach mode; best-effort (a write failure warns, never fails the run). |
 | `pipelineLayer` | `{ layerId: 'e2e', displayName: 'E2E (Playwright)', framework: 'playwright', junitPath: auto }` | Override the pipeline-layer aggregate emitted in `onEnd`, or pass `false` to disable. See below. |
 
 ### Pipeline-layer aggregate
