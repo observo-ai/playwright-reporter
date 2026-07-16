@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import type {
   Reporter,
   TestCase,
@@ -45,6 +46,10 @@ import type {
  *                         Can also be passed as the `runKey` reporter option
  *                         (option wins when both are set — see ReporterOptions).
  *   - OBSERVO_CLI_PATH    path to `observo` binary (default: from PATH)
+ *   - OBSERVO_RUN_KEY_FILE  when the reporter CREATES the run (no run key
+ *                         supplied), write the run identity JSON to this path
+ *                         so an orchestrator can read it back after the run.
+ *                         Also settable as the `metadataFile` reporter option.
  *
  * Activation: reporter no-ops entirely (zero CLI calls) unless
  * OBSERVO_API_KEY is set. Local `npx playwright test` runs without
@@ -76,6 +81,25 @@ interface ReporterOptions {
    * --plan flag is passed and the CLI creates a plan-less run.
    */
   plan?: string;
+  /**
+   * When the reporter CREATES the run itself (no runKey supplied), write
+   * the resulting run identity as JSON to this path so an external
+   * orchestrator can read the run back after the Playwright process
+   * exits. Written once in `onBegin`, immediately after a successful
+   * `run create`, as `{ "run_key": "...", "run_url"?: "...", "run_id"?: "..." }`.
+   *
+   * Motivating case (OB-515): a CI "prove loop" runs generated specs with
+   * NO pre-created run, lets the reporter self-create one, then needs the
+   * run key in a later shell step to hand to an agent — there is no other
+   * channel out of the reporter. Falls back to the OBSERVO_RUN_KEY_FILE
+   * env var. NO-OP in attach mode (runKey supplied): the orchestrator that
+   * pre-created the run already knows its key.
+   *
+   * Best-effort: a write failure logs a warning and never fails the test
+   * run — the orchestrator is expected to treat a missing/empty sidecar as
+   * "no run to prove" rather than rely on the reporter to hard-fail.
+   */
+  metadataFile?: string;
   /**
    * Upload attachments on passed cases too. Defaults to false to keep
    * dashboard storage bounded on green runs.
@@ -118,6 +142,7 @@ interface ResolvedConfig {
   runKey: string; // empty when reporter must create the run
   cliPath: string;
   plan: string;
+  metadataFile: string; // empty = don't write a run-key sidecar
   uploadPassed: boolean;
 }
 
@@ -151,6 +176,9 @@ function resolveConfig(opts: ReporterOptions): ResolvedConfig | null {
     runKey: opts.runKey || process.env.OBSERVO_RUN_KEY || "",
     cliPath: process.env.OBSERVO_CLI_PATH || "observo",
     plan: opts.plan || process.env.OBSERVO_PLAN || "",
+    // Option > env, same precedence as runKey/plan: an explicit config-site
+    // value is self-documenting and survives env churn.
+    metadataFile: opts.metadataFile || process.env.OBSERVO_RUN_KEY_FILE || "",
     uploadPassed: !!opts.uploadPassed,
   };
 }
@@ -383,6 +411,10 @@ class ObservoReporter implements Reporter {
       this.runKey = String(key);
       this.createdRun = true;
       this.warn(`created run ${this.runKey}`);
+      // OB-515: if asked, publish the freshly-created run's identity to a
+      // sidecar so an external orchestrator (which cannot see the reporter's
+      // in-memory state) can read the key back after Playwright exits.
+      this.writeRunKeySidecar(parsed);
     } catch (err) {
       this.warn(`run create failed: ${(err as Error).message}; reporter disabled`);
       this.cfg = null;
@@ -874,6 +906,35 @@ class ObservoReporter implements Reporter {
         }
       });
     });
+  }
+
+  /**
+   * OB-515: write the self-created run's identity to `cfg.metadataFile` so a
+   * downstream shell step can recover it once Playwright has exited. No-op
+   * when no sidecar path is configured. Best-effort: a write failure warns
+   * and is swallowed — the run itself already exists on the dashboard, and
+   * the orchestrator treats an absent sidecar as "nothing to prove" rather
+   * than depending on the reporter to hard-fail the whole test job.
+   *
+   * `parsed` is the JSON `observo run create --json` emitted; we forward
+   * whatever identity fields it carries (run_url / run_id) alongside the
+   * already-resolved run_key so the consumer can link to the dashboard too.
+   */
+  private writeRunKeySidecar(parsed: Record<string, unknown>): void {
+    if (!this.cfg?.metadataFile) return;
+    const payload: Record<string, string> = { run_key: this.runKey };
+    const runUrl = parsed.run_url ?? parsed.runUrl;
+    if (typeof runUrl === "string" && runUrl) payload.run_url = runUrl;
+    const runId = parsed.run_id ?? parsed.id;
+    if (typeof runId === "string" && runId) payload.run_id = runId;
+    try {
+      writeFileSync(this.cfg.metadataFile, JSON.stringify(payload), "utf8");
+      this.warn(`wrote run-key sidecar → ${this.cfg.metadataFile}`);
+    } catch (err) {
+      this.warn(
+        `failed to write run-key sidecar ${this.cfg.metadataFile}: ${(err as Error).message}`,
+      );
+    }
   }
 
   private warn(msg: string): void {

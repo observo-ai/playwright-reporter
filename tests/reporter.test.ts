@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Mock node:child_process BEFORE importing the reporter — vi.mock is
 // hoisted automatically. We capture every spawn() invocation in a
@@ -218,6 +221,73 @@ describe("run lifecycle", () => {
     spawnCalls.length = 0;
     await r.onEnd({ status: "passed" } as any);
     expect(spawnCalls).toHaveLength(0);
+  });
+});
+
+describe("run-key sidecar (OB-515)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "obs-reporter-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("writes {run_key, run_url} after self-create when metadataFile is set", async () => {
+    process.env.OBSERVO_API_KEY = "k";
+    // Make `run create --json` return a url alongside the key so we can assert
+    // the reporter forwards the full identity, not just the bare key.
+    spawnBehavior = (args) =>
+      args.includes("create")
+        ? { stdout: JSON.stringify({ run_key: "RUN-42", run_url: "https://api.observoai.co/runs/RUN-42" }) }
+        : null;
+    const file = join(dir, ".observo-metadata.json");
+    const r = new ObservoReporter({ metadataFile: file });
+    await r.onBegin({} as any, {} as any);
+    expect(existsSync(file)).toBe(true);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      run_key: "RUN-42",
+      run_url: "https://api.observoai.co/runs/RUN-42",
+    });
+  });
+
+  it("honors OBSERVO_RUN_KEY_FILE env as the sidecar path", async () => {
+    process.env.OBSERVO_API_KEY = "k";
+    const file = join(dir, "sidecar.json");
+    process.env.OBSERVO_RUN_KEY_FILE = file;
+    const r = new ObservoReporter();
+    await r.onBegin({} as any, {} as any);
+    // Default mock returns { run_key: "RUN-42" } (no url) → only run_key written.
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ run_key: "RUN-42" });
+  });
+
+  it("does NOT write a sidecar in attach mode (run key supplied)", async () => {
+    process.env.OBSERVO_API_KEY = "k";
+    process.env.OBSERVO_RUN_KEY = "RUN-99";
+    const file = join(dir, ".observo-metadata.json");
+    const r = new ObservoReporter({ metadataFile: file });
+    await r.onBegin({} as any, {} as any);
+    // Attach mode returns before self-create — the orchestrator already knows
+    // the key, so no CLI create AND no sidecar.
+    expect(spawnCalls).toHaveLength(0);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("a sidecar write failure never disables the run (best-effort)", async () => {
+    process.env.OBSERVO_API_KEY = "k";
+    // Point at a path under a NON-existent directory → writeFileSync throws
+    // ENOENT. The run was still created, so onEnd must still finish it.
+    const file = join(dir, "no-such-dir", "sidecar.json");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const r = new ObservoReporter({ metadataFile: file });
+    await r.onBegin({} as any, {} as any);
+    expect(existsSync(file)).toBe(false);
+    expect(warn.mock.calls.flat().join(" ")).toMatch(/failed to write run-key sidecar/);
+    // The run lifecycle is intact: onEnd still calls `run finish` (createdRun).
+    spawnCalls.length = 0;
+    await r.onEnd({ status: "passed" } as any);
+    expect(spawnCalls.some((c) => c.args.includes("finish"))).toBe(true);
+    warn.mockRestore();
   });
 });
 
